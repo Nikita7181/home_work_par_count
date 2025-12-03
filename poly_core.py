@@ -6,23 +6,11 @@ from typing import List, Tuple
 import pyopencl as cl
 import numpy as np
 
-import numpy as np
-
-# Пытаемся подключить CUDA
-try:
-    from numba import cuda
-    GPU_AVAILABLE = cuda.is_available()
-except Exception:
-    GPU_AVAILABLE = False
-
 
 # ====================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ======================
 
 def multiply_polynomials(a: List[int], b: List[int]) -> List[int]:
-    """
-    Перемножает два многочлена с целыми коэффициентами.
-    Коэффициенты задаются от старшего к младшему.
-    """
+    """Перемножает два многочлена (коэффициенты от старшего к младшему)."""
     res = [0] * (len(a) + len(b) - 1)
     for i in range(len(a)):
         for j in range(len(b)):
@@ -31,25 +19,22 @@ def multiply_polynomials(a: List[int], b: List[int]) -> List[int]:
 
 
 def poly_from_roots(roots: List[int]) -> List[int]:
-    """
-    Строит многочлен с заданными целыми корнями (коэффициент при x^n = 1).
-    """
+    """Строит многочлен с заданными целыми корнями (старший коэф = 1)."""
     coeffs = [1]
     for r in roots:
-        coeffs = multiply_polynomials(coeffs, [1, -r])  # (x - r)
+        coeffs = multiply_polynomials(coeffs, [1, -r])
     return coeffs
 
 
 def random_poly_of_degree(deg: int, coef_range=(-5, 5)) -> List[int]:
     """
     Случайный многочлен заданной степени с целыми коэффициентами.
-    Гарантируем, что старший и свободный коэффициенты НЕ нули.
+    Гарантируем, что старший и свободный коэффициенты не нули.
     """
     if deg < 0:
         raise ValueError("Degree must be >= 0")
 
     if deg == 0:
-        # просто ненулевой свободный член
         while True:
             c = random.randint(*coef_range)
             if c != 0:
@@ -67,13 +52,13 @@ def generate_polynomial(degree: int,
     """
     Генератор многочлена:
       - заданная степень (degree),
-      - заданное количество гарантированных ЦЕЛЫХ корней (без кратности),
-      - диапазон для корней root_range.
+      - заданное количество гарантированных ЦЕЛЫХ корней,
+      - остальные коэффициенты случайны.
 
     Возвращает:
       (coeffs, roots)
         coeffs — список коэффициентов (от старшего к младшему),
-        roots  — список гарантированных корней (целые).
+        roots  — список гарантированных целых корней.
     """
     if guaranteed_roots_count > degree:
         raise ValueError("Количество корней не может быть больше степени.")
@@ -81,13 +66,11 @@ def generate_polynomial(degree: int,
     roots = set()
     while len(roots) < guaranteed_roots_count:
         r = random.randint(*root_range)
-        # избегаем корня 0, чтобы свободный коэффициент не обнулялся
         if r != 0:
             roots.add(r)
 
     roots = list(roots)
 
-    # Многочлен, заданный корнями
     poly_root_part = poly_from_roots(roots)
     root_deg = len(poly_root_part) - 1
 
@@ -101,199 +84,196 @@ def generate_polynomial(degree: int,
     return full_poly, roots
 
 
-# ====================== CPU ВАРИАНТ ======================
+# ====================== CPU ВАРИАНТ (СЕТКА) ======================
 
 def eval_poly(coeffs: List[int], x: float) -> float:
-    """
-    Вычисление многочлена в точке x (схема Горнера).
-    coeffs — от старшего к младшему.
-    """
+    """Вычисление многочлена в точке x (схема Горнера)."""
     res = 0.0
     for c in coeffs:
         res = res * x + c
     return res
 
 
-def divisors(n: int) -> List[int]:
+def eval_poly_array_cpu(coeffs: List[int], xs: np.ndarray) -> np.ndarray:
     """
-    Все целые делители числа n (±).
-    Предполагается, что n != 0 (мы это гарантируем при генерации).
+    Векторизованное вычисление значений многочлена на CPU
+    для всех точек xs (используем Horner по всем x).
     """
-    n = abs(n)
-    if n == 0:
-        # по идее сюда не попадём, но на всякий случай
-        return [0]
-    divs = set()
-    for i in range(1, int(math.sqrt(n)) + 1):
-        if n % i == 0:
-            divs.add(i)
-            divs.add(n // i)
-    # добавляем отрицательные
-    all_divs = set()
-    for d in divs:
-        all_divs.add(d)
-        all_divs.add(-d)
-    return sorted(all_divs)
+    xs = np.asarray(xs, dtype=np.float64)
+    res = np.zeros_like(xs, dtype=np.float64)
+    for c in coeffs:
+        res = res * xs + c
+    return res
+
+
+def roots_from_grid(xs: np.ndarray, ys: np.ndarray, tol: float = 1e-6) -> List[float]:
+    """
+    Поиск корней по вычисленным значениям на сетке:
+      - если |y_i| < tol → считаем x_i корнем,
+      - если y_i * y_{i+1} < 0 → корень между ними, приближаем линейной интерполяцией.
+    Дополнительно схлопываем близко расположенные корни.
+    """
+    xs = np.asarray(xs, dtype=np.float64)
+    ys = np.asarray(ys, dtype=np.float64)
+
+    roots = []
+    n = len(xs)
+
+    for i in range(n - 1):
+        x1, x2 = xs[i], xs[i + 1]
+        y1, y2 = ys[i], ys[i + 1]
+
+        # Точка сетки близко к корню
+        if abs(y1) < tol:
+            roots.append(x1)
+
+        # Смена знака - корень на отрезке [x1, x2]
+        if y1 * y2 < 0:
+            # Линейная интерполяция
+            dx = x2 - x1
+            dy = y2 - y1
+            if dy != 0:
+                xr = x1 - y1 * dx / dy
+            else:
+                xr = 0.5 * (x1 + x2)
+            roots.append(xr)
+
+    # Проверяем последнюю точку
+    if n > 0 and abs(ys[-1]) < tol:
+        roots.append(xs[-1])
+
+    # Схлопываем близкие корни
+    roots_sorted = sorted(roots)
+    unique_roots = []
+    eps = tol * 10
+    for r in roots_sorted:
+        if not unique_roots or abs(r - unique_roots[-1]) > eps:
+            unique_roots.append(r)
+
+    return unique_roots
 
 
 def find_roots_cpu(coeffs: List[int],
                    search_rational: bool = True,
-                   tol: float = 1e-8) -> List[float]:
+                   tol: float = 1e-6,
+                   x_min: float = -10.0,
+                   x_max: float = 10.0,
+                   grid_size: int = 50000) -> List[float]:
     """
-    Поиск целых и (опционально) рациональных корней по теореме о рациональных корнях.
-
-    coeffs — коэффициенты от старшего к младшему.
-    search_rational:
-        True  — искать и целые, и рациональные p/q,
-        False — искать только целые.
+    Поиск корней на CPU по СЕТКЕ:
+      1) Строим равномерную сетку на [x_min, x_max] из grid_size точек,
+      2) Считаем значения многочлена на всех точках,
+      3) Ищем смены знака и точки, где |p(x)| < tol.
+    Параметр search_rational оставлен только для совместимости и тут не используется.
     """
-    a0 = coeffs[-1]   # свободный член
-    an = coeffs[0]    # старший коэффициент
-
-    p_cand = divisors(a0)   # делители свободного члена
-    q_cand = divisors(an)   # делители старшего коэффициента
-
-    roots = set()
-
-    # целые корни (p)
-    for p in p_cand:
-        x = float(p)
-        if abs(eval_poly(coeffs, x)) < tol:
-            roots.add(x)
-
-    # рациональные p/q
-    if search_rational:
-        for p in p_cand:
-            for q in q_cand:
-                x = p / q
-                if abs(eval_poly(coeffs, x)) < tol:
-                    roots.add(float(x))
-
-    return sorted(roots)
+    xs = np.linspace(x_min, x_max, grid_size, dtype=np.float64)
+    ys = eval_poly_array_cpu(coeffs, xs)
+    roots = roots_from_grid(xs, ys, tol)
+    return roots
 
 
-# ====================== GPU ВАРИАНТ (Numba CUDA) ======================
+# ====================== OPENCL GPU ПО СЕТКЕ ======================
 
-if GPU_AVAILABLE:
-    @cuda.jit
-    def eval_poly_kernel(coeffs, xs, results, tol):
-        """
-        CUDA-ядро: каждому потоку — один кандидат x.
-        coeffs: 1D массив коэффициентов (float64) от старшего к младшему.
-        xs:     1D массив кандидатов x (float64).
-        results: 1D int32, 1 — корень, 0 — нет.
-        """
-        i = cuda.grid(1)
-        if i < xs.size:
-            x = xs[i]
-            acc = 0.0
-            for j in range(coeffs.size):
-                acc = acc * x + coeffs[j]
-            if abs(acc) < tol:
-                results[i] = 1
-            else:
-                results[i] = 0
-
-
-def generate_candidates(coeffs: List[int],
-                        search_rational: bool = True) -> List[float]:
+def find_roots_gpu_opencl(
+    coeffs: List[int],
+    search_rational: bool = True,
+    tol: float = 1e-6,
+    x_min: float = -10.0,
+    x_max: float = 10.0,
+    grid_size: int = 50000,
+) -> List[float]:
     """
-    Генерирует кандидатов по теореме о рациональных корнях.
-    """
-    a0 = coeffs[-1]
-    an = coeffs[0]
-
-    p = divisors(a0)
-    q = divisors(an)
-
-    cands = set()
-
-    # целые кандидаты (p)
-    for pp in p:
-        cands.add(float(pp))
-
-    # рациональные p/q
-    if search_rational:
-        for pp in p:
-            for qq in q:
-                cands.add(pp / qq)
-
-    return sorted(cands)
-
-
-def find_roots_gpu_opencl(coeffs, search_rational=True, tol=1e-8):
-    """
-    Реализация GPU-вычисления корней через OpenCL.
-    Работает на NVIDIA / AMD / Intel на Windows без проблем.
+    Поиск корней на GPU (OpenCL) по СЕТКЕ:
+      1) Строим сетку xs на CPU,
+      2) На GPU считаем значения p(xs) для всех точек (массовый параллелизм),
+      3) На CPU анализируем ys: смена знака / |y| < tol → корни.
+    Параметр search_rational оставлен только для совместимости и тут не используется.
     """
 
-    # Генерируем кандидатов по теореме
-    candidates = generate_candidates(coeffs, search_rational)
-    if not candidates:
-        return []
+    # 1. Сетка по X
+    xs_np = np.linspace(x_min, x_max, grid_size, dtype=np.float64)
+    coeffs_np = np.asarray(coeffs, dtype=np.float64)
+    n = xs_np.size
+    ys_np = np.zeros(n, dtype=np.float64)
 
-    coeffs_np = np.array(coeffs, dtype=np.float64)
-    xs_np = np.array(candidates, dtype=np.float64)
-    res_np = np.zeros(xs_np.size, dtype=np.int32)
-
-    # Выбираем первый доступный OpenCL-устройство
+    # 2. Ищем GPU-устройство
     platforms = cl.get_platforms()
-    devices = platforms[0].get_devices()
+    gpu_device = None
+    for p in platforms:
+        devs = p.get_devices(device_type=cl.device_type.GPU)
+        if devs:
+            gpu_device = devs[0]
+            break
 
-    ctx = cl.Context(devices)
+    if gpu_device is None:
+        # Фоллбэк: если GPU нет, считаем на CPU
+        return find_roots_cpu(coeffs, search_rational, tol, x_min, x_max, grid_size)
+
+    ctx = cl.Context([gpu_device])
     queue = cl.CommandQueue(ctx)
 
-    # Буферы
     mf = cl.mem_flags
     coeffs_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=coeffs_np)
-    xs_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=xs_np)
-    res_buf = cl.Buffer(ctx, mf.WRITE_ONLY, res_np.nbytes)
+    xs_buf     = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=xs_np)
+    ys_buf     = cl.Buffer(ctx, mf.WRITE_ONLY, ys_np.nbytes)
 
-    # OpenCL kernel
     kernel_code = """
-    __kernel void poly_eval(
+    #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+
+    __kernel void poly_eval_grid(
         __global const double* coeffs,
         const int coeff_count,
         __global const double* xs,
-        __global int* results,
-        const double tol
+        __global double* ys,
+        const int n
     ) {
         int i = get_global_id(0);
+        if (i >= n) return;
+
         double x = xs[i];
         double acc = 0.0;
 
-        for (int j = 0; j < coeff_count; j++) {
+        // схема Горнера
+        for (int j = 0; j < coeff_count; ++j) {
             acc = acc * x + coeffs[j];
         }
 
-        results[i] = (fabs(acc) < tol) ? 1 : 0;
+        ys[i] = acc;
     }
-    """
+    """;
 
     program = cl.Program(ctx, kernel_code).build()
 
-    # Запуск GPU ядра
-    program.poly_eval(
+    local_size = 256
+    global_size = ((n + local_size - 1) // local_size) * local_size
+
+    program.poly_eval_grid(
         queue,
-        (xs_np.size,),  # global size
-        None,           # local size = auto
+        (global_size,),
+        (local_size,),
         coeffs_buf,
         np.int32(coeffs_np.size),
         xs_buf,
-        res_buf,
-        np.float64(tol)
+        ys_buf,
+        np.int32(n),
     )
 
-    # Извлекаем результат обратно в CPU память
-    cl.enqueue_copy(queue, res_np, res_buf)
+    cl.enqueue_copy(queue, ys_np, ys_buf)
     queue.finish()
 
-    # Собираем корни
-    roots = [float(x) for x, r in zip(xs_np, res_np) if r == 1]
-    return sorted(set(roots))
+    # 3. Анализируем сетку на CPU, чтобы выделить корни
+    roots = roots_from_grid(xs_np, ys_np, tol)
+    return roots
 
 
-def solve_single_polynomial(coeffs, use_gpu=True, search_rational=True):
+# ====================== ОБЁРТКА ДЛЯ ОДНОГО МНОГОЧЛЕНА ======================
+
+def solve_single_polynomial(coeffs, use_gpu: bool = True, search_rational: bool = True):
+    """
+    Решает один многочлен:
+      - CPU по сетке,
+      - GPU по сетке (если use_gpu=True).
+    """
     cpu = find_roots_cpu(coeffs, search_rational)
     gpu = find_roots_gpu_opencl(coeffs, search_rational) if use_gpu else None
     return cpu, gpu
@@ -307,30 +287,29 @@ def benchmark(degrees: List[int],
     """
     Бенчмарк: для списка степеней
       - генерирует многочлены,
-      - измеряет время CPU и GPU поиска корней.
+      - измеряет время CPU и GPU поиска корней на сетке.
 
-    Возвращает dict с:
-      - degrees
-      - cpu_times
-      - gpu_times
+    Используются фиксированные параметры сетки:
+      x ∈ [-10, 10], grid_size = 50_000
     """
+
     cpu_times = []
     gpu_times = []
 
     for deg in degrees:
         coeffs, roots = generate_polynomial(deg, min(guaranteed_roots, deg))
 
-        # CPU
+        # CPU по сетке
         t0 = time.perf_counter()
-        _ = find_roots_cpu(coeffs, search_rational)
-        t1 = time.perf_counter()
-        cpu_times.append(t1 - t0)
+        _ = find_roots_cpu(coeffs, search_rational,
+                           tol=1e-6, x_min=-10.0, x_max=10.0, grid_size=50000)
+        cpu_times.append(time.perf_counter() - t0)
 
-        # GPU
+        # GPU по сетке
         t0 = time.perf_counter()
-        _ = find_roots_gpu_opencl(coeffs, search_rational)
-        t1 = time.perf_counter()
-        gpu_times.append(t1 - t0)
+        _ = find_roots_gpu_opencl(coeffs, search_rational,
+                                  tol=1e-6, x_min=-10.0, x_max=10.0, grid_size=50000)
+        gpu_times.append(time.perf_counter() - t0)
 
     return {
         "degrees": degrees,

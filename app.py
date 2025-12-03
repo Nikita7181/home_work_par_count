@@ -2,14 +2,12 @@
 from flask import Flask, render_template, request, jsonify
 from concurrent.futures import ThreadPoolExecutor
 import uuid
-import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+import time
 
 from poly_core import (
     generate_polynomial,
     find_roots_cpu,
     find_roots_gpu_opencl,
-    GPU_AVAILABLE,
 )
 
 app = Flask(__name__)
@@ -24,11 +22,8 @@ jobs = {}  # job_id -> {"status": ..., "progress": ..., "result": ..., "error": 
 def run_benchmark_job(job_id, degrees, guaranteed_roots, search_rational):
     """
     Выполняет бенчмарк в отдельном потоке и записывает результаты в jobs[job_id].
-    В случае ошибки — выводит полный traceback в консоль.
     """
     try:
-        import time
-
         total = len(degrees)
         results = {
             "degrees": [],
@@ -40,38 +35,50 @@ def run_benchmark_job(job_id, degrees, guaranteed_roots, search_rational):
             # генерируем многочлен
             coeffs, roots = generate_polynomial(deg, min(guaranteed_roots, deg))
 
-            # CPU
+            # CPU (сеточный метод)
             t0 = time.perf_counter()
-            _ = find_roots_cpu(coeffs, search_rational)
+            _ = find_roots_cpu(
+                coeffs,
+                search_rational,
+                tol=1e-6,
+                x_min=-10.0,
+                x_max=10.0,
+                grid_size=50000,
+            )
             cpu_t = time.perf_counter() - t0
 
-            # GPU
+            # GPU (сеточный метод)
             t0 = time.perf_counter()
-            _ = find_roots_gpu_opencl(coeffs, search_rational)
+            _ = find_roots_gpu_opencl(
+                coeffs,
+                search_rational,
+                tol=1e-6,
+                x_min=-10.0,
+                x_max=10.0,
+                grid_size=50000,
+            )
             gpu_t = time.perf_counter() - t0
 
-            # записываем результат
+            # сохраняем значения
             results["degrees"].append(deg)
             results["cpu_times"].append(cpu_t)
             results["gpu_times"].append(gpu_t)
 
-            # обновляем прогресс 0..1
+            # обновляем прогресс
             jobs[job_id]["progress"] = i / total
 
-        # всё успешно
+        # Всё успешно
         jobs[job_id]["status"] = "finished"
         jobs[job_id]["result"] = results
 
     except Exception as e:
-        # выводим полный traceback в консоль
         import traceback
-        print("\n" + "="*70)
+        print("\n" + "="*80)
         print(" BENCHMARK ERROR (job_id =", job_id, ")")
-        print("="*70)
+        print("="*80)
         print(traceback.format_exc())
-        print("="*70 + "\n")
+        print("="*80 + "\n")
 
-        # записываем статус ошибки для фронта
         jobs[job_id]["status"] = "error"
         jobs[job_id]["error"] = str(e)
 
@@ -79,7 +86,8 @@ def run_benchmark_job(job_id, degrees, guaranteed_roots, search_rational):
 
 @app.route("/")
 def index():
-    return render_template("index.html", gpu_available=GPU_AVAILABLE)
+    return render_template("index.html")
+
 
 
 @app.route("/api/run_benchmark", methods=["POST"])
@@ -101,28 +109,50 @@ def api_run_benchmark():
         "error": None,
     }
 
-    executor.submit(run_benchmark_job, job_id, degrees, guaranteed_roots, search_rational)
+    executor.submit(
+        run_benchmark_job,
+        job_id,
+        degrees,
+        guaranteed_roots,
+        search_rational
+    )
 
     return jsonify({"jobId": job_id})
+
+
 
 @app.route("/api/solve_poly", methods=["POST"])
 def api_solve_poly():
     data = request.json
 
-    coeffs = data.get("coeffs")     # список коэффициентов
-    use_gpu = data.get("useGpu", True)
-    search_rational = data.get("searchRational", True)
+    coeffs = data.get("coeffs")
+    use_gpu = bool(data.get("useGpu", True))
+    search_rational = bool(data.get("searchRational", True))
 
     if not coeffs or not isinstance(coeffs, list):
         return jsonify({"error": "coeffs must be a list"}), 400
 
     try:
         # CPU
-        cpu_roots = find_roots_cpu(coeffs, search_rational)
+        cpu_roots = find_roots_cpu(
+            coeffs,
+            search_rational,
+            tol=1e-6,
+            x_min=-10.0,
+            x_max=10.0,
+            grid_size=50000,
+        )
 
-        # GPU (OpenCL)
+        # GPU
         if use_gpu:
-            gpu_roots = find_roots_gpu_opencl(coeffs, search_rational)
+            gpu_roots = find_roots_gpu_opencl(
+                coeffs,
+                search_rational,
+                tol=1e-6,
+                x_min=-10.0,
+                x_max=10.0,
+                grid_size=50000,
+            )
         else:
             gpu_roots = None
 
@@ -136,6 +166,7 @@ def api_solve_poly():
         return jsonify({"error": str(e)}), 500
 
 
+
 @app.route("/api/status/<job_id>")
 def api_status(job_id):
     job = jobs.get(job_id)
@@ -144,6 +175,6 @@ def api_status(job_id):
     return jsonify(job)
 
 
+
 if __name__ == "__main__":
-    # host="0.0.0.0" чтобы можно было зайти с других устройств в сети
     app.run(debug=True, host="0.0.0.0", port=5000)
